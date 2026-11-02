@@ -1,199 +1,185 @@
 """
-Read the observing logs: where each telescope was pointing, and when
+pointing.py -- turn observing_logs.db into a table of where the telescopes pointed.
 
-Observing logs record pointing as segments -- a telescope sits on one
-RA/Dec from a start time to a stop time, then moves on. pointing.py
-turns a log into one standard pointing table that later steps use to
-ask "where was telescope X pointing at time t?"
-
-Real logs are not available yet, so if no log file is given we ASSUME
-every telescope tracks the Crab Nebula (M1) for the whole recording
-window, 08:30 -> 12:30 UTC.
-
-
-Standard output columns:
-    telescope: telescope name
-    start: UTC datetime the segment begins (inclusive)
-    stop: UTC datetime the segment ends (exclusive)
-    target: target name ("" if unknown)
-    ra_deg, dec_deg: ICRS (J2000) pointing centre, degrees
-
-
-Expected log file (.csv), one row per segment:
-    telescope,start_utc,stop_utc,target,ra_deg,dec_deg
-    tel1,2026-10-08 08:30,2026-10-08 12:30,crab,83.63308,22.01450
-
+For each run (row) it gives start/end in UTC and the RA/Dec of the pointing
+centre = target position + wobble offset.
 
 Usage:
-    # no logs yet -> assume the Crab Nebula from 08:30 to 12:30 UTC
-    python pointing.py --night 2026-10-08
+    python pointing.py observing_logs.db                       # all runs
+    python pointing.py observing_logs.db --date 2026-10-20
+    python pointing.py observing_logs.db -o data/pointing.csv
+    python pointing.py observing_logs.db --start "2026-10-16 08:00" --stop "2026-10-16 13:00"
 
-    # a real observing log
-    python pointing.py --night 2026-10-08 --log data/raw/palomar_2026-10-08_obslog.csv
-
+LIMITS (read these):
+  * The database stores only the target name and EAST/WEST, NOT RA/Dec.
+    RA/Dec here is computed: catalogue position + a wobble offset.
+    Catalogue positions come from target_coords.db, then TARGETS, then Sesame.
+  * WOBBLE_DEG is a PLACEHOLDER (0). Get the real value and direction from Jerome.
+  * The offset direction (EAST = +RA) is an ASSUMPTION. Confirm it too.
+  * It cannot see mount errors (e.g. the 5-6' Dec drift on 10/20) -- only mount logs can.
 """
-
 import argparse
-import json
-from pathlib import Path
+import functools
+import os
+import sqlite3
 
 import numpy as np
 import pandas as pd
 
+# ------------------------------------------------------------------ settings
+DB_PATH = "data/observingLogs/observing_logs.db"
+COORDS_DB_PATH = "data/observingLogs/target_coords.db"   # target_name -> ra_deg, dec_deg
 
-SITE_NAME = "palomar"
-CLEAN_DIR = Path("data/clean")
+WOBBLE_DEG = 0.0          # <-- PLACEHOLDER. Size of the wobble offset, in degrees on the sky.
+EAST_IS_PLUS_RA = True    # <-- ASSUMPTION: "EAST" wobble moves the pointing toward larger RA.
 
-TELESCOPES = ("tel1",)
-
-# Crab Nebula (M1), ICRS: RA 05h34m31.94s, Dec +22d00m52.2s
-CRAB_RA_DEG = 83.63308
-CRAB_DEC_DEG = 22.01450
-
-# the assumed recording window, UTC, on the night's date
-RECORDING_START = "08:30"
-RECORDING_STOP = "12:30"
-
-OUTPUT_COLUMNS = ["telescope", "start", "stop", "target", "ra_deg", "dec_deg"]
+# Targets missing from target_coords.db. J2000 positions in degrees (ICRS).
+# Verify against SIMBAD before trusting.
+TARGETS = {
+    "LSI +61 303":  (40.13192, 61.22933),
+}
 
 
-def parse_utc(value):
-    """Accept a string or Timestamp; return a UTC Timestamp."""
-    ts = pd.Timestamp(value)
-    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+# CDS Sesame name resolver: tries SIMBAD, then NED, then VizieR, and returns
+# ICRS J2000 RA/Dec. Older astropy (5.2, the last for Python 3.8) still has the
+# retired cdsweb.u-strasbg.fr address and a plain-http Harvard mirror built in,
+# so the current https servers are given explicitly, tried in this order.
+SESAME_URLS = [
+    "https://cds.unistra.fr/cgi-bin/nph-sesame/",
+    "https://vizier.cfa.harvard.edu/viz-bin/nph-sesame/",
+]
+SESAME_TIMEOUT_S = 20
 
 
-def assumed_log(night, telescopes=TELESCOPES):
-    """Placeholder log: every telescope on the Crab for the whole recording window."""
-
-    start = parse_utc(f"{night} {RECORDING_START}")
-    stop = parse_utc(f"{night} {RECORDING_STOP}")
-    return pd.DataFrame({
-        "telescope": list(telescopes),
-        "start_utc": start,
-        "stop_utc": stop,
-        "target": "crab",
-        "ra_deg": CRAB_RA_DEG,
-        "dec_deg": CRAB_DEC_DEG,
-    })
-
-
-def load_log(log_path):
-    """Read an observing log .csv (format in the module docstring)."""
-    return pd.read_csv(log_path)
-
-
-def convert_types(df):
-    """Make every column the type later steps expect"""
-
-    missing = [c for c in ("telescope", "start_utc", "stop_utc", "ra_deg", "dec_deg")
-               if c not in df.columns]
-    if missing:
-        raise ValueError(f"Missing required columns: {missing}")
-
-    df = df.rename(columns={"start_utc": "start", "stop_utc": "stop"}).copy()
-    df["start"] = pd.to_datetime(df["start"], utc=True)
-    df["stop"] = pd.to_datetime(df["stop"], utc=True)
-    df["telescope"] = df["telescope"].astype("string").str.strip()
-    df["target"] = (df["target"].astype("string").str.strip().fillna("")
-                    if "target" in df else "")
-    for col in ("ra_deg", "dec_deg"):
-        df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
-    return df
-
-
-def clean_rows(df):
-    """Drop segments that cannot be used, as well as why each was dropped"""
-
-    log = {"rows_in": len(df)}
-
-    def drop(mask, reason):
-        nonlocal df
-        log[reason] = mask.sum()
-        df = df[~mask]
-
-    drop(df["start"].isna() | df["stop"].isna()
-         | (df["telescope"].fillna("") == ""), "missing_time_or_telescope")
-    drop(df["ra_deg"].isna() | df["dec_deg"].isna(), "missing_ra_dec")
-    drop(~df["ra_deg"].between(0, 360) | ~df["dec_deg"].between(-90, 90), "bad_ra_dec")
-    drop(df["stop"] <= df["start"], "stop_before_start")
-
-    # a telescope can only point one way at a time
-    df = df.sort_values(["telescope", "start"]).reset_index(drop=True)
-    prev_stop = df.groupby("telescope")["stop"].shift()
-    overlaps = int((df["start"] < prev_stop).sum())
-    if overlaps:
-        raise ValueError(f"{overlaps} log segments overlap the previous one "
-                         "for the same telescope")
-
-    log["rows_out"] = len(df)
-    return df, log
-
-
-def pointing_at(pointing, telescope, times):
+@functools.lru_cache(maxsize=None)     # read the file once
+def load_target_coords(path=COORDS_DB_PATH):
     """
-    RA/Dec of `telescope` at each of `times` (UTC).
+    target_coords.db as {lower-case name: (ra_deg, dec_deg, status)}.
 
-    Returns a DataFrame indexed like `times` with target, ra_deg, dec_deg;
-    rows are NaN where the telescope was not on any logged segment.
+    status is ok | not_found | error | skipped; "skipped" marks names that
+    aren't sky positions (Darks, Focus, ...). Missing file -> empty dict.
     """
-
-    times = pd.Series(pd.to_datetime(times, utc=True)).reset_index(drop=True)
-    segs = pointing[pointing["telescope"] == telescope].sort_values("start")
-    out = pd.DataFrame({"time": times, "target": pd.NA,
-                        "ra_deg": np.nan, "dec_deg": np.nan})
-    if segs.empty:
-        return out
-
-    # last segment starting at or before each time, kept only if it hasn't stopped
-    i = np.searchsorted(segs["start"].values, times.values, side="right") - 1
-    valid = i >= 0
-    seg = segs.iloc[np.clip(i, 0, None)].reset_index(drop=True)
-    valid &= (times < seg["stop"]).values
-    for col in ("target", "ra_deg", "dec_deg"):
-        out.loc[valid, col] = seg.loc[valid, col].values
-    return out
+    if not os.path.isfile(path):
+        print(f"WARNING: no target coordinate database at {path}; using TARGETS and Sesame only")
+        return {}
+    con = sqlite3.connect(path)
+    rows = con.execute("SELECT target_name, ra_deg, dec_deg, status FROM target_coords").fetchall()
+    con.close()
+    return {" ".join(str(n).split()).lower(): (ra, dec, str(status).strip().lower())
+            for n, ra, dec, status in rows}
 
 
-#------------------- running it all -------------------
+@functools.lru_cache(maxsize=None)     # one Sesame lookup per name, not per run
+def target_radec(name):
+    """
+    Catalogue RA/Dec in degrees. Looked up in order:
+        1. target_coords.db   (names it marks "skipped" get no coordinates)
+        2. TARGETS above
+        3. Sesame (SIMBAD / NED / VizieR) -- needs internet
+    """
+    key = " ".join(str(name).split())
+    ra, dec, status = load_target_coords().get(key.lower(), (None, None, None))
+    if status == "ok" and ra is not None and dec is not None:
+        return float(ra), float(dec)
+    if status == "skipped":
+        return (np.nan, np.nan)
+    for k, v in TARGETS.items():
+        if k.lower() == key.lower():
+            return v
+    try:
+        from astropy.coordinates import SkyCoord, name_resolve
+        from astropy.utils.data import conf as data_conf
+        with name_resolve.sesame_url.set(SESAME_URLS), \
+             name_resolve.sesame_database.set("all"), \
+             data_conf.set_temp("remote_timeout", SESAME_TIMEOUT_S):
+            c = SkyCoord.from_name(key)           # needs internet
+        return float(c.ra.deg), float(c.dec.deg)
+    except Exception as e:
+        print(f"WARNING: Sesame lookup failed for {key!r}: {type(e).__name__}: {e}")
+        return (np.nan, np.nan)
 
 
-def build_pointing(night, log_path=None, out_dir=CLEAN_DIR):
-    night = pd.Timestamp(night).strftime("%Y-%m-%d")
-    if log_path:
-        source, raw = "observing_log", load_log(log_path)
-    else:
-        source, raw = "assumed_crab", assumed_log(night)
+def apply_wobble(ra, dec, side):
+    """Shift the pointing by WOBBLE_DEG along RA, toward EAST or WEST."""
+    sign = {"EAST": 1, "WEST": -1}.get(str(side).strip().upper(), 0)
+    if not EAST_IS_PLUS_RA:
+        sign = -sign
+    # one degree on the sky along RA is 1/cos(dec) degrees of RA
+    return (ra + sign * WOBBLE_DEG / np.cos(np.radians(dec))) % 360, dec
 
-    df = convert_types(raw)
-    df, log = clean_rows(df)
-    df = df[OUTPUT_COLUMNS]
 
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{SITE_NAME}_{night}_pointing.parquet"
-    df.to_parquet(out_path, index=False)
+def to_utc(date, clock):
+    """Combine ut_date with a start/end value that may be a full timestamp or just a time."""
+    s = str(clock).strip()
+    ts = pd.to_datetime(s, utc=True, errors="coerce") if len(s) > 8 else pd.NaT
+    if pd.isna(ts):                                  # just "03:23:17" -> attach the date
+        ts = pd.to_datetime(f"{date} {s}", utc=True, errors="coerce")
+    return ts
 
-    print(f"Source : {source}" + (f"  ({log_path})" if log_path else
-          f"  (Crab Nebula, {RECORDING_START} -> {RECORDING_STOP} UTC)"))
-    for reason, n in log.items():
-        if reason not in ("rows_in", "rows_out") and n:
-            print(f"  dropped {n:>6}  {reason}")
-    for _, r in df.iterrows():
-        print(f"  {r['telescope']:<8} {r['start']} -> {r['stop']}  "
-              f"{r['target'] or '?':<8} RA {r['ra_deg']:9.5f}  Dec {r['dec_deg']:+9.5f}")
 
-    log.update({"source": source, "log_file": str(log_path) if log_path else None,
-                "night": night, "telescopes": sorted(df["telescope"].unique().tolist())})
-    out_path.with_suffix(".json").write_text(json.dumps(log, indent=2, default=int))
-    print(f"Kept   : {log['rows_out']} segments, {len(log['telescopes'])} telescope(s)")
-    print(f"Saved  : {out_path}")
-    return df
+def load_runs(db_path=DB_PATH, date=None, start=None, stop=None):
+    """
+    Pointing table for every run in the log, or only those on `date`, or only
+    those overlapping the UTC window [start, stop) -- clipped to that window.
+    """
+    if not os.path.isfile(db_path):       # sqlite3.connect() would silently create an empty file
+        raise SystemExit(f"No such file: {db_path}  (current folder: {os.getcwd()})")
+    con = sqlite3.connect(db_path)
+    tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+    if "observing_logs" not in tables:
+        con.close()
+        raise SystemExit(f"{db_path} has no 'observing_logs' table (tables found: {tables}). "
+                         f"Wrong file? Size is {os.path.getsize(db_path)} bytes.")
+    df = pd.read_sql("SELECT * FROM observing_logs", con)
+    con.close()
+    if date:
+        df = df[df["ut_date"] == date]
+
+    df["start_utc"] = [to_utc(d, t) for d, t in zip(df["ut_date"], df["start_ut"])]
+    df["end_utc"] = [to_utc(d, t) for d, t in zip(df["ut_date"], df["end_ut"])]
+    # a run that ends "before" it starts crossed midnight UT
+    wrapped = df["end_utc"] < df["start_utc"]
+    df.loc[wrapped, "end_utc"] += pd.Timedelta(days=1)
+
+    if start is not None or stop is not None:
+        start = pd.Timestamp(start or df["start_utc"].min())
+        stop = pd.Timestamp(stop or df["end_utc"].max())
+        start = start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
+        stop = stop.tz_localize("UTC") if stop.tzinfo is None else stop.tz_convert("UTC")
+        df = df[(df["end_utc"] > start) & (df["start_utc"] < stop)].copy()
+        df["start_utc"] = df["start_utc"].clip(lower=start)
+        df["end_utc"] = df["end_utc"].clip(upper=stop)
+
+    coords = df["target"].map(target_radec)
+    df["target_ra"] = [c[0] for c in coords]
+    df["target_dec"] = [c[1] for c in coords]
+    pts = [apply_wobble(r, d, s) for r, d, s in
+           zip(df["target_ra"], df["target_dec"], df["pointing_side"])]
+    df["ra_deg"] = [p[0] for p in pts]
+    df["dec_deg"] = [p[1] for p in pts]
+
+    cols = ["ut_date", "obs_id", "site", "target", "start_utc", "end_utc",
+            "pointing_side", "target_ra", "target_dec", "ra_deg", "dec_deg"]
+    return df[cols].sort_values("start_utc").reset_index(drop=True)
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description="Build one night's telescope pointing table")
-    p.add_argument("--night", required=True, help='UTC date, e.g. "2026-10-08"')
-    p.add_argument("--log", help="observing log .csv; omit to assume the Crab Nebula")
+    p = argparse.ArgumentParser(description="Pointing table from observing_logs.db")
+    p.add_argument("db")
+    p.add_argument("--date", help="only this UT date, e.g. 2026-10-20")
+    p.add_argument("--start", help='only runs overlapping this UTC window, e.g. "2026-10-16 08:00"')
+    p.add_argument("--stop", help='end of that window, e.g. "2026-10-16 13:00"')
+    p.add_argument("-o", "--out", help="save as CSV")
     a = p.parse_args()
-    build_pointing(a.night, a.log)
+
+    runs = load_runs(a.db, a.date, a.start, a.stop)
+    pd.set_option("display.width", 220); pd.set_option("display.max_columns", 20)
+    print(runs.to_string())
+    if WOBBLE_DEG == 0:
+        print("\nNOTE: WOBBLE_DEG = 0, so ra_deg/dec_deg equal the target position (no wobble applied).")
+    if runs["target_ra"].isna().any():
+        print("WARNING: some targets had no coordinates:",
+              runs.loc[runs["target_ra"].isna(), "target"].unique().tolist())
+    if a.out:
+        runs.to_csv(a.out, index=False)
+        print(f"Saved {a.out}")

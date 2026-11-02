@@ -2,6 +2,7 @@ data/
 *.parquet
 *.csv
 *.log
+*.db
 .env
 settings.conf
 __pycache__/

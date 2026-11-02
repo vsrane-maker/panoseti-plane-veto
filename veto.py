@@ -17,11 +17,15 @@ The +-7 degree test is done on the tangent plane centred on the target
 Simply comparing RA - RA_target would make the patch too narrow away from
 the celestial equator, since lines of RA bunch together towards the poles.
 
-Until pointing.py is ready the target is fixed for the whole file
-(default: the Crab Nebula).
+The pointing comes as a table of runs (from pointing.py): each run has a
+start, an end and an RA / Dec, and only the reports inside a run's time span
+are checked against that run's pointing. Reports outside every run are
+ignored -- the telescope wasn't taking data. Run from the command line, the
+target is fixed for the whole file instead (default: the Crab Nebula).
 
 
 Output columns (one row per aircraft pass through the patch):
+    obs_id, target: the observing run the pass happened during
     icao24, callsign: which aircraft
     enter_time: UTC time of its first report inside the patch
     exit_time: UTC time of its last report inside the patch
@@ -59,7 +63,7 @@ HALF_WIDTH_DEG = 5.0
 # (the plane may have left and come back while OpenSky had no coverage)
 MAX_GAP_S = 60.0
 
-OUTPUT_COLUMNS = ["icao24", "callsign", "enter_time", "exit_time", "duration_s",
+OUTPUT_COLUMNS = ["obs_id", "target", "icao24", "callsign", "enter_time", "exit_time", "duration_s",
                   "n_reports", "closest_x_deg", "closest_y_deg", "alt_deg", "range_km"]
 
 
@@ -119,6 +123,8 @@ def find_intervals(df):
     closest = inside.loc[inside.groupby("interval")["sep_deg"].idxmin()].set_index("interval")
     grouped = inside.groupby("interval")
     out = pd.DataFrame({
+        "obs_id": grouped["obs_id"].first(),
+        "target": grouped["target"].first(),
         "icao24": grouped["icao24"].first(),
         "callsign": grouped["callsign"].first(),
         "enter_time": grouped["time"].min(),
@@ -148,12 +154,50 @@ def merge_intervals(intervals):
 #------------------- running it all -------------------
 
 
-def veto(sky_path, ra0=CRAB_RA_DEG, dec0=CRAB_DEC_DEG, target="crab",
+def fixed_run(df, ra0, dec0, target):
+    """A one-run pointing table: one target for the whole sky file."""
+    return pd.DataFrame([{"obs_id": "", "target": target,
+                          "start_utc": df["time"].min(), "end_utc": df["time"].max(),
+                          "ra_deg": ra0, "dec_deg": dec0}])
+
+
+def flag_runs(df, runs, half_width=HALF_WIDTH_DEG):
+    """
+    Check each run's slice of the sky table against that run's pointing.
+
+    Returns the flagged reports that fell inside some run, tagged with its
+    obs_id and target. If runs overlap, a report is checked once per run.
+    """
+
+    pieces = []
+    for run in runs.itertuples(index=False):
+        part = df[(df["time"] >= run.start_utc) & (df["time"] <= run.end_utc)]
+        part = flag_in_patch(part, run.ra_deg, run.dec_deg, half_width)
+        part["obs_id"], part["target"] = run.obs_id, run.target
+        pieces.append(part)
+    if not pieces:
+        return df.iloc[0:0].assign(in_patch=False, sep_deg=np.nan, obs_id="", target="")
+    return pd.concat(pieces, ignore_index=True)
+
+
+def veto(sky_path, runs=None, ra0=CRAB_RA_DEG, dec0=CRAB_DEC_DEG, target="crab",
          half_width=HALF_WIDTH_DEG, out_dir=VETO_DIR):
+    """
+    Veto one sky file against a pointing table from pointing.py
+    (columns obs_id, target, start_utc, end_utc, ra_deg, dec_deg).
+    With runs=None the target is fixed at (ra0, dec0) for the whole file.
+    """
+
     sky_path = Path(sky_path)
     df = pd.read_parquet(sky_path)
-    df = flag_in_patch(df, ra0, dec0, half_width)
-    intervals = find_intervals(df)
+    if runs is None:
+        runs = fixed_run(df, ra0, dec0, target)
+    runs = runs.reset_index(drop=True)
+    flagged = flag_runs(df, runs, half_width)
+    # intervals are split per run (and per aircraft) so a pass never spans two pointings
+    intervals = pd.concat([find_intervals(g) for _, g in flagged.groupby("obs_id", sort=False)]
+                          or [find_intervals(flagged)], ignore_index=True)
+    intervals = intervals.sort_values("enter_time").reset_index(drop=True)
     merged = merge_intervals(intervals)
     vetoed_s = sum((b - a).total_seconds() for a, b in merged)
 
@@ -163,11 +207,17 @@ def veto(sky_path, ra0=CRAB_RA_DEG, dec0=CRAB_DEC_DEG, target="crab",
     out_path = out_dir / f"{stem}_veto.csv"
     intervals.to_csv(out_path, index=False)
 
-    log = {"sky_file": str(sky_path), "target": target,
-           "target_ra_deg": ra0, "target_dec_deg": dec0, "half_width_deg": half_width,
+    run_log = [{"obs_id": r.obs_id, "target": r.target,
+                "start_utc": str(r.start_utc), "end_utc": str(r.end_utc),
+                "ra_deg": float(r.ra_deg), "dec_deg": float(r.dec_deg),
+                "intervals": int((intervals["obs_id"] == r.obs_id).sum())}
+               for r in runs.itertuples(index=False)]
+    log = {"sky_file": str(sky_path), "half_width_deg": half_width,
            "max_gap_s": MAX_GAP_S,
            "file_start": str(df["time"].min()), "file_stop": str(df["time"].max()),
-           "rows_in_patch": int(df["in_patch"].sum()),
+           "runs": run_log,
+           "rows_checked": len(flagged),
+           "rows_in_patch": int(flagged["in_patch"].sum()),
            "intervals": len(intervals),
            "aircraft": int(intervals["icao24"].nunique()),
            "vetoed_s": vetoed_s,
@@ -175,7 +225,10 @@ def veto(sky_path, ra0=CRAB_RA_DEG, dec0=CRAB_DEC_DEG, target="crab",
     out_path.with_suffix(".json").write_text(json.dumps(log, indent=2))
 
     print(f"Read   : {sky_path}  ({len(df)} rows, {df['time'].min()} -> {df['time'].max()})")
-    print(f"Target : {target}  RA {ra0:.5f}  Dec {dec0:+.5f}  (+-{half_width} deg patch)")
+    print(f"Patch  : +-{half_width} deg around each run's pointing")
+    for r in run_log:
+        print(f"  {r['obs_id'] or '-':<12} {r['target']:<14} {r['start_utc']} -> {r['end_utc']}  "
+              f"RA {r['ra_deg']:.5f}  Dec {r['dec_deg']:+.5f}  {r['intervals']} intervals")
     if intervals.empty:
         print("No aircraft entered the patch")
     else:
@@ -198,4 +251,4 @@ if __name__ == "__main__":
     a = p.parse_args()
     if (a.ra, a.dec) != (CRAB_RA_DEG, CRAB_DEC_DEG) and a.target == "crab":
         p.error("give --target a name when using a custom --ra / --dec")
-    veto(a.sky_path, a.ra, a.dec, a.target, a.half_width)
+    veto(a.sky_path, ra0=a.ra, dec0=a.dec, target=a.target, half_width=a.half_width)
