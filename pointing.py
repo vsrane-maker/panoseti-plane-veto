@@ -8,7 +8,7 @@ Usage:
     python pointing.py observing_logs.db                       # all runs
     python pointing.py observing_logs.db --date 2026-10-20
     python pointing.py observing_logs.db -o data/pointing.csv
-    python pointing.py observing_logs.db --start "2026-10-16 08:00" --stop "2026-10-16 13:00"
+    python pointing.py observing_logs.db --start "2026-10-20 08:00" --stop "2026-10-20 11:00"
 
 LIMITS (read these):
   * The database stores only the target name and EAST/WEST, NOT RA/Dec.
@@ -135,8 +135,9 @@ def load_runs(db_path=DB_PATH, date=None, start=None, stop=None):
     if date:
         df = df[df["ut_date"] == date]
 
-    df["start_utc"] = [to_utc(d, t) for d, t in zip(df["ut_date"], df["start_ut"])]
-    df["end_utc"] = [to_utc(d, t) for d, t in zip(df["ut_date"], df["end_ut"])]
+    # pd.to_datetime keeps the datetime dtype even when no rows matched
+    df["start_utc"] = pd.to_datetime([to_utc(d, t) for d, t in zip(df["ut_date"], df["start_ut"])], utc=True)
+    df["end_utc"] = pd.to_datetime([to_utc(d, t) for d, t in zip(df["ut_date"], df["end_ut"])], utc=True)
     # a run that ends "before" it starts crossed midnight UT
     wrapped = df["end_utc"] < df["start_utc"]
     df.loc[wrapped, "end_utc"] += pd.Timedelta(days=1)
