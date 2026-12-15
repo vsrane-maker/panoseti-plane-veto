@@ -16,7 +16,7 @@ Requires:
     An approved OpenSky Account (pyopensky asks for credentials on first run) 
 
 """
-
+import os
 import argparse
 import json
 import math 
@@ -24,6 +24,19 @@ from datetime import datetime, timezone
 from pathlib import Path 
 
 import pandas as pd 
+
+def load_env(path=Path(__file__).parent / ".env"):
+    """Copy KEY=VALUE lines from .env into environment (if the file exists)"""
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip("").strip(""))
+
+
+load_env()
 
 
 SITE_NAME = "palomar"
@@ -152,7 +165,7 @@ def fetch_night(start, stop, dry_run=False):
     else:
         
         df.to_parquet(data_path, index=False)
-        status, n_rows, n_aircraft = "ok", len(df), df["icao24"].nunique()
+        status, n_rows, n_aircraft = "ok", len(df), int(df["icao24"].nunique())
 
     meta = {
         "source": "opensky_trino",

@@ -9,10 +9,15 @@ Chains the steps together so a night can be processed with one command:
                      and where the telescope pointed during each one
     5. veto.py       for each run, find when aircraft cross the patch
                      around that run's pointing
+    6. peaks.py      find peaks in the detector currents and flag which are
+                     planes (needs data/detector/detector-currents-plot_YYYYMMDD.csv;
+                     skipped if that file isn't there)
 
-Give the UT date of the night (YYYY-MM-DD). The observing log is read for
-that date, and the OpenSky window runs from the earliest run start to the
-latest run end (runs that cross midnight UT are handled).
+Give the UT date of the night (YYYY-MM-DD). The default observing log is first
+refreshed from the server if it has changed (update_log.py); a log given with
+--log is used as it is. The log is read for that date, and the OpenSky window
+runs from the earliest run start to the latest run end (runs that cross
+midnight UT are handled).
 
 Only aircraft reports inside a logged run are checked; time between runs
 (slewing, darks, no data taken) is ignored. Runs whose target has no known
@@ -34,11 +39,14 @@ Usage:
 
 import argparse
 from datetime import datetime
+from pathlib import Path
 
 import fetch
 import geometry
 import normalize
+import peaks
 import pointing
+import update_log
 import veto
 
 
@@ -82,6 +90,9 @@ def run_pipeline(date, log_path=pointing.DB_PATH, ra=None, dec=None, target=None
         raise ValueError("give both ra and dec, or neither")
     fixed = ra is not None
 
+    if Path(log_path).resolve() == Path(pointing.DB_PATH).resolve():
+        update_log.update_log(log_path)
+
     # read the log first: no point downloading aircraft data for a night with no runs
     runs = night_runs(date, log_path, known_only=not fixed)
     if runs.empty:
@@ -92,22 +103,30 @@ def run_pipeline(date, log_path=pointing.DB_PATH, ra=None, dec=None, target=None
     if fixed:
         runs = None
 
-    print("\n=== 1/4 fetch")
+    print("\n=== 1/5 fetch")
     raw_path = fetch.fetch_night(start, stop)
     if raw_path is None:
         print("No aircraft data for this window -- nothing to veto")
         return None
 
-    print("\n=== 2/4 normalize")
+    print("\n=== 2/5 normalize")
     tracks_path = normalize.normalize(raw_path)
 
-    print("\n=== 3/4 geometry")
+    print("\n=== 3/5 geometry")
     sky_path = geometry.add_geometry(tracks_path)
 
-    print("\n=== 4/4 veto")
+    print("\n=== 4/5 veto")
     if runs is None:
-        return veto.veto(sky_path, ra0=ra, dec0=dec, target=target or "custom")
-    return veto.veto(sky_path, runs)
+        intervals = veto.veto(sky_path, ra0=ra, dec0=dec, target=target or "custom")
+    else:
+        intervals = veto.veto(sky_path, runs)
+
+    print("\n=== 5/5 peaks")
+    if not peaks.currents_path(date).is_file():
+        print(f"No detector currents at {peaks.currents_path(date)} -- skipping peak finding")
+        return intervals
+    peaks.find_peaks(date, log_path=log_path, ra=ra, dec=dec)
+    return intervals
 
 
 if __name__ == "__main__":
