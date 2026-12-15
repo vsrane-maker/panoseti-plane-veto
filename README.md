@@ -69,15 +69,15 @@ python pipeline.py 2026-10-16 --ra 83.822 --dec -5.391 --target M42
 
 ## Pipeline steps
 
-| Step | Script | Reads | Writes |
-|---|---|---|---|
-| Refresh log | `update_log.py` | observing-log server | `data/observingLogs/observing_logs.db` |
-| Pointings | `pointing.py` | observing log, `target_coords.db` | (in memory) |
-| 1. Fetch | `fetch.py` | OpenSky Trino | `data/raw/palomar_<date>_opensky.parquet` + `.json` |
-| 2. Normalize | `normalize.py` | raw file | `data/clean/palomar_<date>_tracks.parquet` + `.json` |
-| 3. Geometry | `geometry.py` | tracks file | `data/clean/palomar_<date>_sky.parquet` + `.json` |
-| 4. Veto | `veto.py` | sky file + pointings | `data/veto/palomar_<date>_veto.csv` + `.json` |
-| 5. Peaks | `peaks.py` | detector currents + veto + sky | `data/peaks/palomar_<date>_peaks.csv` + `.json` + `.png` |
+| Step         | Script          | Reads                             | Writes                                                   |
+| ------------ | --------------- | --------------------------------- | -------------------------------------------------------- |
+| Refresh log  | `update_log.py` | observing-log server              | `data/observingLogs/observing_logs.db`                   |
+| Pointings    | `pointing.py`   | observing log, `target_coords.db` | (in memory)                                              |
+| 1. Fetch     | `fetch.py`      | OpenSky Trino                     | `data/raw/palomar_<date>_opensky.parquet` + `.json`      |
+| 2. Normalize | `normalize.py`  | raw file                          | `data/clean/palomar_<date>_tracks.parquet` + `.json`     |
+| 3. Geometry  | `geometry.py`   | tracks file                       | `data/clean/palomar_<date>_sky.parquet` + `.json`        |
+| 4. Veto      | `veto.py`       | sky file + pointings              | `data/veto/palomar_<date>_veto.csv` + `.json`            |
+| 5. Peaks     | `peaks.py`      | detector currents + veto + sky    | `data/peaks/palomar_<date>_peaks.csv` + `.json` + `.png` |
 
 Every step also works on its own:
 
@@ -151,14 +151,14 @@ when the aircraft leaves the patch or when there is a gap of more than 60 s.
 
 `palomar_<date>_veto.csv` has one row per aircraft pass:
 
-| Column | Meaning |
-|---|---|
-| `obs_id`, `target` | the run the pass happened during |
-| `icao24`, `callsign` | which aircraft |
-| `enter_time`, `exit_time`, `duration_s` | first and last in-patch report (UTC) |
-| `n_reports` | in-patch reports |
-| `closest_x_deg`, `closest_y_deg` | offset from the pointing (RA east +, Dec north +) at closest approach |
-| `alt_deg`, `range_km` | elevation and distance of the aircraft at closest approach |
+| Column                                  | Meaning                                                               |
+| --------------------------------------- | --------------------------------------------------------------------- |
+| `obs_id`, `target`                      | the run the pass happened during                                      |
+| `icao24`, `callsign`                    | which aircraft                                                        |
+| `enter_time`, `exit_time`, `duration_s` | first and last in-patch report (UTC)                                  |
+| `n_reports`                             | in-patch reports                                                      |
+| `closest_x_deg`, `closest_y_deg`        | offset from the pointing (RA east +, Dec north +) at closest approach |
+| `alt_deg`, `range_km`                   | elevation and distance of the aircraft at closest approach            |
 
 The `.json` lists the runs, the merged vetoed time ranges, and `vetoed_s`, the
 total seconds during which any aircraft was in the patch.
@@ -202,6 +202,7 @@ result does not depend much on the exact value. Change it with `--k-sigma` and
 `--min-peak`.
 
 Outputs:
+
 - `palomar_<date>_peaks.csv`: one row per event, with time, peak size (µA and σ),
   the arrays that saw it, `is_plane`, matched callsigns and nearest aircraft.
 - `palomar_<date>_peaks.json`: settings, noise levels, counts, and the aircraft in
@@ -255,15 +256,15 @@ what was dropped, so a night's results can be traced back.
 
 Settings are constants at the top of each script:
 
-| Setting | File | Default |
-|---|---|---|
-| Site position (`SITE_LAT_DEG`, `SITE_LON_DEG`, `SITE_HEIGHT_M`) | `fetch.py`, `geometry.py` | 33.356°, −116.863°, 1706 m |
-| Search box (`MAX_AIRCRAFT_ALT_M`, `MIN_FOV_ELEVATION_DEG`, `EXTRA_MARGIN_KM`) | `fetch.py` | 13 500 m, 20°, 10 km |
-| Patch half-width (`HALF_WIDTH_DEG`), interval gap (`MAX_GAP_S`) | `veto.py` | 5°, 60 s |
-| Wobble (`WOBBLE_DEG`, `EAST_IS_PLUS_RA`) | `pointing.py` | 0°, True |
-| Extra target positions (`TARGETS`) | `pointing.py` | LSI +61 303 |
-| Peak thresholds and timings | `peaks.py` | see [Peaks](#6-peaks-peakspy) |
-| Log server URL (`LOG_URL`) | `update_log.py` | |
+| Setting                                                                       | File                      | Default                       |
+| ----------------------------------------------------------------------------- | ------------------------- | ----------------------------- |
+| Site position (`SITE_LAT_DEG`, `SITE_LON_DEG`, `SITE_HEIGHT_M`)               | `fetch.py`, `geometry.py` | 33.356°, −116.863°, 1706 m    |
+| Search box (`MAX_AIRCRAFT_ALT_M`, `MIN_FOV_ELEVATION_DEG`, `EXTRA_MARGIN_KM`) | `fetch.py`                | 13 500 m, 20°, 10 km          |
+| Patch half-width (`HALF_WIDTH_DEG`), interval gap (`MAX_GAP_S`)               | `veto.py`                 | 5°, 60 s                      |
+| Wobble (`WOBBLE_DEG`, `EAST_IS_PLUS_RA`)                                      | `pointing.py`             | 0°, True                      |
+| Extra target positions (`TARGETS`)                                            | `pointing.py`             | LSI +61 303                   |
+| Peak thresholds and timings                                                   | `peaks.py`                | see [Peaks](#6-peaks-peakspy) |
+| Log server URL (`LOG_URL`)                                                    | `update_log.py`           |                               |
 
 The site position is defined in both `fetch.py` and `geometry.py`. Change both
 together.
@@ -276,5 +277,5 @@ together.
 - **Mount errors are not seen.** The pointing comes from the log, not from the
   mount, so drifts (e.g. the 5–6′ Dec drift on 2026-10-20) aren't included.
 - **OpenSky coverage has gaps.** An aircraft that isn't reported (no ADS-B, or no
-  receiver in range) can't be vetoed. Unexplained peaks may still be aircraft.
-- **One site.** Palomar is hard-coded.
+  receiver in range) can't be vetoed. Unexplained peaks may still be aircraft, though usually rare.
+- **Fixed site.** Palomar is hard-coded, if you wish to change the observation site this needs to be changed within `fetch.py` by changing `SITE_NAME`, `SITE_LAT`, `SITE_LOG`, and `SITE_HEIGHT `.
